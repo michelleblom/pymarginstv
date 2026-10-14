@@ -440,7 +440,19 @@ def stvdistance(candidates: Sequence[CandidateLike], ballots: list[Ballot],
                 for co in nonsupers:
                     if ce != co and candpos[co] > r:
                         model.addCons(vcr[ce,r] >= vcr[co,r])
-    
+
+            # -seatorder: a candidate seated on a quota has, at its quota
+            # round rq, a tally at least that of every candidate still
+            # standing. One that reached a quota in round rq too is seated
+            # later, so is no larger; any other is below the quota in rq.
+            # At round 0 or just after an elimination, rq == r and the
+            # constraint above already covers it.
+            elif args.seatorder and ce in order_q and ce in nonsupers:
+                rq = order_q[ce]
+                for co in nonsupers:
+                    if ce != co and candpos[co] > r:
+                        model.addCons(vcr[ce,rq] >= vcr[co,rq])
+
             if r != LAST_ROUND:
                 # define transfer value variable for candidate who has
                 # just been seated.
