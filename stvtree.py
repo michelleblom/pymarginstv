@@ -623,7 +623,7 @@ def compute_elim_quota_lb_STV26_q_prefix(eqlbctx: EqlbCtx, cands: Sequence[Candi
     ballots: list[Ballot], order_c: list[int], order_a: list[int], \
     quota: int, order_q: dict[int, QRange], elim_tallies: Optional[list[float]], \
     transfers_only: bool = False, sumq: bool = False, \
-    multielim: bool = False) -> EqlbCtx:
+    multielim: bool = False, seatorder: bool = False) -> EqlbCtx:
     """
     With transfers_only set, walk the prefix purely to maintain transfer values
     (and gone/gone_set/gone_pos/winners), accumulating none of the bounds. The
@@ -850,6 +850,26 @@ def compute_elim_quota_lb_STV26_q_prefix(eqlbctx: EqlbCtx, cands: Sequence[Candi
 
                     quota_lb = max(quota_lb, quota - cmax, displacement_cost)
 
+                # -seatorder: ce is seated ahead of every candidate c still
+                # standing, so ce's tally at its quota round q is at least c's.
+                # If c reached a quota in round q too, the larger goes first. If
+                # c reaches one later, or never, c is below the quota at round q
+                # while ce is at or above it. Every ballot has last moved before
+                # q <= qearliest, so these tallies are exact.
+                if seatorder and not transfers_only and ce in order_q:
+                    q = order_q[ce][0]
+                    if q == i:
+                        qtallies = max_tallies
+                    else:
+                        qtallies = tallies_at_round_q_prefix(q, transfer, \
+                            winners, gone_pos, cands, ballots, order_c, \
+                            order_q, eqlbctx.N)
+
+                    for c in rem:
+                        if c != ce:
+                            quota_lb = max(quota_lb, \
+                                0.5 * (qtallies[c] - qtallies[ce]))
+
         gone.append(ce)
         gone_set.add(ce)
         gone_pos[ce] = i
@@ -895,6 +915,48 @@ def compute_elim_quota_lb_STV26_q_prefix(eqlbctx: EqlbCtx, cands: Sequence[Candi
 
 
 
+def tallies_at_round_q_prefix(i: int, transfer: dict[int, tuple[float,float]], \
+    winners: Container[int], gone_pos: dict[int, int], cands: Sequence[CandidateLike], \
+    ballots: list[Ballot], order_c: list[int], order_q: dict[int, QRange], \
+    N: int) -> list[float]:
+    """
+    Tallies at the start of round i of the prefix, after order_c[:i] has been
+    processed. A ballot skips an order_q member whose quota round is at or
+    before the ballot's last move, and otherwise sits with its first standing
+    preference. Tallies are exact for order_q members, and for every standing
+    candidate whose quota round, if any, is at or after i.
+    """
+    if i == 0:
+        return [cand.fp_votes for cand in cands]
+
+    gone = order_c[:i]
+    gone_set = set(gone)
+    tallies: list[float] = [0.0] * N
+
+    for b in ballots:
+        sv_add = None
+        move_r = -1
+        for p in b.prefs:
+            if p in gone_set:
+                continue
+
+            if sv_add is None:
+                sv_add, move_r = calc_tallies_q_prefix(b, gone, \
+                    transfer, winners, order_q, gone_pos)
+
+            if p in order_q:
+                if order_q[p][0] > move_r:
+                    tallies[p] += sv_add
+                    break
+                else:
+                    continue
+
+            tallies[p] += sv_add
+            break
+
+    return tallies
+
+
 def backcompute_nq_bound(i : int, ctx : EqlbCtx, cands: Sequence[CandidateLike], ballots: list[Ballot],\
                          order_c : list[int], order_q: dict[int, QRange], quota : int):
 
@@ -905,9 +967,9 @@ def backcompute_nq_bound(i : int, ctx : EqlbCtx, cands: Sequence[CandidateLike],
     # before i -- order_c[:i] -- have been processed. Slicing to i+1 instead
     # values the ballots at the start of round i+1, and then a candidate whose
     # quota round is exactly i+1 gets charged for a quota it is entitled to
-    # hold, inflating a lower bound (the unsound direction). The i == 0 branch
-    # below, which uses first preferences, is the same convention, as is the
-    # round loop in compute_elim_quota_lb_STV26_q_prefix.
+    # hold, inflating a lower bound (the unsound direction). The i == 0 case
+    # in tallies_at_round_q_prefix, which uses first preferences, is the same
+    # convention, as is the round loop in compute_elim_quota_lb_STV26_q_prefix.
     #
     # order_c[i] itself never needs excluding by gone_set: a candidate seated
     # at round i has a quota round at or before i, so the filter below drops it.
@@ -923,32 +985,8 @@ def backcompute_nq_bound(i : int, ctx : EqlbCtx, cands: Sequence[CandidateLike],
     if rem_qs == []:
         return no_quota_lb, nq_cons_added
 
-    tallies: list[float]
-    if i == 0:
-        tallies = [cand.fp_votes for cand in cands]
-    else:
-        tallies = [0.0] * ctx.N
-
-        for b in ballots:
-            sv_add = None
-            move_r = -1
-            for p in b.prefs:
-                if p in gone_set:
-                    continue
-
-                if sv_add is None:
-                    sv_add, move_r = calc_tallies_q_prefix(b, gone, \
-                        ctx.transfer, ctx.winners, order_q, ctx.gone_pos)
-
-                if p in order_q:
-                    if order_q[p][0] > move_r:
-                        tallies[p] += sv_add
-                        break
-                    else:
-                        continue
-
-                tallies[p] += sv_add
-                break
+    tallies = tallies_at_round_q_prefix(i, ctx.transfer, ctx.winners, \
+        ctx.gone_pos, cands, ballots, order_c, order_q, ctx.N)
 
     for c in rem_qs:
         no_quota_lb = max(no_quota_lb, tallies[c] - quota)
@@ -2541,7 +2579,7 @@ def eval_child_initial(node_order_c: list[int], node_order_a: list[int], \
         if args.useqprefix:
             _eqlbctx = compute_elim_quota_lb_STV26_q_prefix(_eqlbctx, candidates, \
                 ballots, node_order_c, node_order_a, quota, node_order_q, None, \
-                sumq=args.sumq, multielim=args.multielim)
+                sumq=args.sumq, multielim=args.multielim, seatorder=args.seatorder)
         else:
             _eqlbctx  = compute_elim_quota_lb_STV26(_eqlbctx, candidates, ballots, \
                 node_order_c, node_order_a, quota, node_order_q, sumq=args.sumq, \
@@ -2648,7 +2686,7 @@ def eval_child(parent_dist: float, eqlbctx: EqlbCtx, disp_cache: DispCache, node
         if args.useqprefix:
             _eqlbctx = compute_elim_quota_lb_STV26_q_prefix(eqlbctx, candidates, \
                 ballots, node_order_c, node_order_a, quota, node_order_q, precomputed_elim_tallies, \
-                sumq=args.sumq, multielim=args.multielim)
+                sumq=args.sumq, multielim=args.multielim, seatorder=args.seatorder)
         else:
             _eqlbctx = compute_elim_quota_lb_STV26(eqlbctx, candidates, ballots, \
                 node_order_c, node_order_a, quota, node_order_q, \

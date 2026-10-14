@@ -115,6 +115,11 @@ if __name__ == "__main__":
     # -eqlbc).
     parser.add_argument("-multielim", action='store_true', default=False)
 
+    # Input: whether to require each candidate seated on a quota to have a
+    # tally, at its quota round, at least that of every candidate still
+    # standing (needs -eqlb or -eqlbc, and -useqprefix).
+    parser.add_argument("-seatorder", action='store_true', default=False)
+
     # Output: Log file 
     parser.add_argument('-log', dest='log', type=str)
 
