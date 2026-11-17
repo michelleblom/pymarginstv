@@ -185,6 +185,36 @@ int padding_start(std::span<const int> order_a, int ncands) {
 
 } // namespace
 
+double elim_round_lb(const std::vector<double>& tallies, Cand e, std::span<const Cand> others,
+                     double quota, double deficit_sum, bool sumnq, bool multielim, bool elimnq) {
+    const auto te = tallies[static_cast<std::size_t>(e)];
+    std::vector<double> gaps;
+    std::vector<double> capped;
+    double most_gap = -std::numeric_limits<double>::infinity();
+    double most_over = 0;
+    double over_sum = 0;
+    for (const auto c : others) {
+        const auto tc = tallies[static_cast<std::size_t>(c)];
+        gaps.push_back(te - tc);
+        capped.push_back(te - std::min(tc, quota));
+        most_gap = std::max(most_gap, te - tc);
+        const auto over = py_max0(tc - quota);
+        most_over = std::max(most_over, over);
+        over_sum += over;
+    }
+    double lb = std::max({0.0, te - quota, 0.5 * most_gap, most_over});
+    if (sumnq) {
+        lb = std::max(lb, over_sum + py_max0(te - quota));
+    }
+    if (multielim) {
+        lb = std::max(lb, multi_elim_lb(std::move(gaps), deficit_sum));
+    }
+    if (elimnq) {
+        lb = std::max(lb, elim_nq_lb(std::move(capped), over_sum, deficit_sum));
+    }
+    return lb;
+}
+
 QValue calc_tallies_q_prefix(std::span<const Pref> prefs, double votes, std::span<const Cand> gone,
                              std::span<const int> gone_pos, const CandSet& winners,
                              std::span<const double> tv_lo, std::span<const int> qround) {

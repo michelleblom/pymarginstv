@@ -154,6 +154,11 @@ EqlbCtx compute_eqlb_stv26(const EqlbCtx& in, const BoundInputs& bi, const Prefi
 
 EqlbCtx compute_eqlb_bst19(const EqlbCtx& in, const BoundInputs& bi, const PrefixRef& p);
 
+// The bounds an ordered elimination round gives, from that round's tallies:
+// e is eliminated while 'others' stand and nobody holds a quota.
+double elim_round_lb(const std::vector<double>& tallies, Cand e, std::span<const Cand> others,
+                     double quota, double deficit_sum, bool sumnq, bool multielim, bool elimnq);
+
 // Round tallies for the children of a node whose walk stands at ctx.round.
 RoundTallies compute_round_tallies_q_prefix(const EqlbCtx& ctx, const BoundInputs& bi,
                                             std::span<const Cand> order_c, const OrderQ& q);

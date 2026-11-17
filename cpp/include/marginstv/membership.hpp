@@ -37,6 +37,11 @@ class RunState {
                             double floor, double deficit, bool sumnq, bool elimnq,
                             int depth) const;
 
+    // Tallies in the round where l is the last of IN to go, the rest of IN
+    // gone (last_round_tallies in membership.py). in is in candidate order.
+    [[nodiscard]] std::vector<double> last_round_tallies(const std::vector<Cand>& in,
+                                                         Cand l) const;
+
     // Displacement bound tightened by IN (dlb in membership.py).
     [[nodiscard]] double dlb(const std::vector<Cand>& in, const CandSet& reported,
                              bool changed) const;

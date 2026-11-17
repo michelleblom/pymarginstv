@@ -30,6 +30,10 @@ largest T0 in IN:
   S+   more OUT candidates than seats left: someone outside IN must reach
        the quota when the run ends, and the additions that lift them share
        the budget with those keeping OUT above top.
+  L    run closed, IN of two or more: one of IN goes last, with the rest
+       of IN gone, so the tallies in that round are known for each choice.
+       The least of the ordinary elimination-round bounds over the choices
+       (run_last_lb in stvtree.py).
   D    the displacement bound at the run's start (as
        compute_disp_lb_STV26_q_prefix computes it there), over the reported
        losers not in IN: 0 once the outcome has changed, impossible when
@@ -243,14 +247,34 @@ class RunState:
             Tmin: tallies with IN gone. F[l, x]: value of the rows x holds
             then that rank l above x.
         """
+        _, tmin, F, _ = self._flow(IN)
+        return tmin, F
+
+    def last_round_tallies(self, IN: frozenset, l: int) -> np.ndarray:
+        """
+            Tallies in the round where l is the last of IN to go: the rest
+            of IN is gone, so l holds the rows ranking it above their
+            holder, and the rows with no holder that rank it.
+        """
+        _, tmin, F, G = self._flow(IN)
+        t = tmin - F[l]
+        t[l] = F[l].sum() + G[l]
+        return t
+
+    def _flow(self, IN: frozenset) -> tuple:
+        """
+            (h, Tmin, F, G) with IN gone: each row's holder position, the
+            tallies, F as in tmin_flow, and G[l], the value of the rows left
+            with no holder that rank l.
+        """
         v = self._tf.get(IN)
         if v is not None:
-            return v[1], v[2]
+            return v
         gone = self._mask(IN)
         for c in IN:
             parent = IN - {c}
             if parent in self._tf:
-                h, tmin, F = self._add_in(*self._tf[parent], c, gone)
+                h, tmin, F, G = self._add_in(*self._tf[parent], c, gone)
                 break
         else:
             h = self._first_pos(~gone)
@@ -264,13 +288,18 @@ class RunState:
             F = _bincount(pair, weights=self.w[self.seg[before]], \
                 minlength=self.ncand * self.ncand).reshape(self.ncand, \
                 self.ncand)
-        self._put(self._tf, IN, (h, tmin, F), self.TF_KEEP)
-        return tmin, F
+            none = ~ok[self.seg]
+            G = _bincount(self.flat[none], weights=self.w[self.seg[none]], \
+                minlength=self.ncand)
+        v = (h, tmin, F, G)
+        self._put(self._tf, IN, v, self.TF_KEEP)
+        return v
 
-    def _add_in(self, h_parent, tmin_parent, F_parent, c, gone):
+    def _add_in(self, h_parent, tmin_parent, F_parent, G_parent, c, gone):
         """
             Only the rows c holds move, to their next candidate not gone;
-            that candidate's column of F gains their whole span.
+            that candidate's column of F gains their whole span. Rows with
+            nowhere to go add to G for every candidate they rank.
         """
         ok = h_parent < self.big
         moved = np.nonzero(ok)[0]
@@ -300,7 +329,13 @@ class RunState:
             F += _bincount(pair, weights=self.w[bb], \
                 minlength=self.ncand * self.ncand).reshape(self.ncand, \
                 self.ncand)
-        return h, tmin, F
+        G = G_parent.copy()
+        left = moved[~has]
+        span, bb = expand_ranges(self.start[left], self.ends[left], left)
+        if len(span):
+            G += _bincount(self.flat[span], weights=self.w[bb], \
+                minlength=self.ncand)
+        return h, tmin, F, G
 
     # ------------------------------------------------------------ bounds
 

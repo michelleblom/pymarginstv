@@ -136,6 +136,24 @@ void RunState::tmin_flow(const std::vector<char>& in, std::vector<double>& tmin,
     }
 }
 
+std::vector<double> RunState::last_round_tallies(const std::vector<Cand>& in, Cand l) const {
+    std::vector<char> gone(static_cast<std::size_t>(ncand_), 0);
+    for (const auto c : in) {
+        gone[static_cast<std::size_t>(c)] = 1;
+    }
+    gone[static_cast<std::size_t>(l)] = 0;
+    std::vector<double> t(static_cast<std::size_t>(ncand_), 0.0);
+    for (std::size_t r = 0; r < rows_.size(); ++r) {
+        for (const auto c : rows_[r]) {
+            if (gone[static_cast<std::size_t>(c)] == 0) {
+                t[static_cast<std::size_t>(c)] += w_[r]; // the row's holder
+                break;
+            }
+        }
+    }
+    return t;
+}
+
 double RunState::lb(const std::vector<Cand>& in, const std::vector<Cand>& out, double floor,
                     double deficit, bool sumnq, bool elimnq, int depth) const {
     const auto q = quota_;

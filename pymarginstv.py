@@ -142,8 +142,8 @@ if __name__ == "__main__":
 
     # Input: expand a node whose prefix is empty or ends with a seating
     # into blocks of eliminations when a strong/weak/other split proves a
-    # budget of at least -seedf times the starting upper bound. Results
-    # are then capped at that budget.
+    # budget of at least -seedf times the starting upper bound. Elections
+    # needing that budget or more are left to a leftover child of the node.
     parser.add_argument('-weakseed', action='store_true', default=False)
     parser.add_argument('-seedf', type=float, default=0.25)
 

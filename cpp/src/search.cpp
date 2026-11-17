@@ -246,7 +246,6 @@ void add_block_children(const SearchInputs& in, const TreeNode& node, const Weak
                 spec.running_ub = running_ub;
                 spec.blocks = node.blocks;
                 spec.blocks.emplace_back(start, start + static_cast<int>(block.size()));
-                spec.cap = split.k;
                 ex.children.push_back(std::move(spec));
             }
 
@@ -264,6 +263,30 @@ void add_block_children(const SearchInputs& in, const TreeNode& node, const Weak
             }
         }
     }
+
+    // The blocks cover the elections with fewer than split.k changed
+    // ballots. The rest are left to a leftover child: the node again, with
+    // at least split.k (in whole ballots) as its bound.
+    ChildSpec left;
+    left.parent_dist = py_max(
+        node.dist, py_max(PyNum::integer(0), py_ceil(split.k.as_double() - 1e-6)));
+    left.order_c = forder_c;
+    left.order_a = forder_a;
+    left.order_q = node.order_q;
+    left.winners = winners;
+    CandSet placed(n);
+    for (const auto c : forder_c) {
+        placed.set(c);
+    }
+    for (int c = 0; c < n; ++c) {
+        if (!placed.test(c)) {
+            left.rem.push_back(c);
+        }
+    }
+    left.running_ub = running_ub;
+    left.blocks = node.blocks;
+    left.nosplit = true;
+    ex.children.push_back(std::move(left));
 }
 
 } // namespace
@@ -387,6 +410,31 @@ PyNum whole(double x) {
         return PyNum::real(x);
     }
     return py_max(PyNum::integer(0), py_ceil(x - 1e-6));
+}
+
+// Bound for a closed run from its last elimination (run_last_lb in
+// stvtree.py): the least, over which candidate of IN went last, of that
+// round's ordinary bounds. in is in candidate order.
+double run_last_lb(const SearchInputs& in, const RunState& st, const std::vector<Cand>& in_set,
+                   double deficit_sum) {
+    const auto& o = *in.options;
+    std::vector<char> mask(static_cast<std::size_t>(in.bounds.ncands), 0);
+    for (const auto c : in_set) {
+        mask[static_cast<std::size_t>(c)] = 1;
+    }
+    std::vector<Cand> others;
+    for (const auto c : st.standing()) {
+        if (mask[static_cast<std::size_t>(c)] == 0) {
+            others.push_back(c);
+        }
+    }
+    auto best = std::numeric_limits<double>::infinity();
+    for (const auto l : in_set) {
+        best = std::min(best, elim_round_lb(st.last_round_tallies(in_set, l), l, others,
+                                            static_cast<double>(in.bounds.quota), deficit_sum,
+                                            o.sumnq, o.multielim, o.elimnq));
+    }
+    return best;
 }
 
 // A child whose run is still open (eval_open_run in stvtree.py).
@@ -580,6 +628,18 @@ Expansion membership_expansion(const SearchInputs& in, const TreeNode& node,
         return spec;
     };
 
+    // A closed run of two or more also has its last elimination's bound.
+    auto closed_dist = [&](std::vector<Cand> final_in) {
+        if (final_in.size() < 2) {
+            return node.dist;
+        }
+        std::sort(final_in.begin(), final_in.end());
+        return py_max(node.dist,
+                      whole(run_last_lb(in, *st, final_in, node.eqlbctx.deficit_sum)));
+    };
+    const std::vector<Cand> run_in(forder_c.begin() + static_cast<std::ptrdiff_t>(rs),
+                                   forder_c.end());
+
     Cand next = -1;
     for (const auto c : st->order()) {
         if (!in_set.test(c) && !out_set.test(c)) {
@@ -609,8 +669,11 @@ Expansion membership_expansion(const SearchInputs& in, const TreeNode& node,
         oa.push_back(0);
         if (static_cast<int>(rem.size()) == seats_left) {
             if (!(missing == rem_set)) {
-                ex.children.push_back(
-                    base(oc, oa, forder_q, winners, rem, true, closed_blocks(blocks)));
+                auto final_in = run_in;
+                final_in.push_back(c);
+                auto spec = base(oc, oa, forder_q, winners, rem, true, closed_blocks(blocks));
+                spec.parent_dist = closed_dist(std::move(final_in));
+                ex.children.push_back(std::move(spec));
             }
         } else if (static_cast<int>(rem.size()) > seats_left) {
             auto spec = base(oc, oa, forder_q, winners, rem, false, blocks);
@@ -633,6 +696,7 @@ Expansion membership_expansion(const SearchInputs& in, const TreeNode& node,
 
     // Close the run with exactly IN eliminated and seat someone.
     const auto closed = closed_blocks(fblocks);
+    const auto close_dist = closed_dist(run_in);
     for (const auto r : standing) {
         auto node_winners = winners;
         node_winners.set(r);
@@ -684,7 +748,9 @@ Expansion membership_expansion(const SearchInputs& in, const TreeNode& node,
         for (auto i = lenf; i >= minqr; --i) {
             auto q = forder_q;
             q.push_back({r, i, i});
-            ex.children.push_back(base(oc, oa, std::move(q), node_winners, new_rem, isleaf, closed));
+            auto spec = base(oc, oa, std::move(q), node_winners, new_rem, isleaf, closed);
+            spec.parent_dist = close_dist;
+            ex.children.push_back(std::move(spec));
         }
     }
     return ex;
@@ -757,15 +823,12 @@ Expansion generate_children(const SearchInputs& in, const TreeNode& node, const 
         });
 
     // -weakseed: expand into blocks of eliminations when a split qualifies.
-    if (o.weakseed) {
+    // A leftover node is expanded normally.
+    if (o.weakseed && !node.nosplit) {
         if (const auto split = weak_seed_split(in.bounds, forder_c, forder_a, forder_q, running_ub,
                                                in.orig_ub, o.seedf, o.seedmaxchildren)) {
             add_block_children(in, node, *split, forder_c, forder_a, fwinners, running_ub, ex);
-            // With no block children nothing would carry the split's budget
-            // to the search, so the node is expanded normally instead.
-            if (!ex.children.empty()) {
-                return ex;
-            }
+            return ex;
         }
     }
 
@@ -866,6 +929,23 @@ Expansion generate_children(const SearchInputs& in, const TreeNode& node, const 
 }
 
 ChildResult eval_child(const SearchInputs& in, const Expansion& ex, const ChildSpec& spec) {
+    if (spec.nosplit) {
+        // A leftover child: the parent again, with parent_dist as its bound.
+        ChildResult res;
+        res.eqlbctx = ex.eqlbctx;
+        res.disp_cache = ex.disp_cache;
+        res.order_c = spec.order_c;
+        res.order_a = spec.order_a;
+        res.order_q = spec.order_q;
+        res.lb = spec.parent_dist;
+        res.dlb = PyNum::integer(0);
+        res.eqlb = PyNum::integer(0);
+        res.dist = spec.parent_dist;
+        res.dist_ub = spec.parent_dist;
+        res.blocks = spec.blocks;
+        res.nosplit = true;
+        return res;
+    }
     if (spec.open_run) {
         return eval_open_run(in, ex, spec);
     }
@@ -880,7 +960,6 @@ ChildResult eval_child(const SearchInputs& in, const Expansion& ex, const ChildS
     ChildResult res;
     res.isleaf = spec.isleaf;
     res.blocks = spec.blocks;
-    res.cap = spec.cap;
     res.out = spec.out;
     res.need_in = spec.need_in;
     res.order_c = spec.order_c;
@@ -1000,7 +1079,7 @@ namespace {
 class Search {
   public:
     Search(const SearchInputs& in, PyNum upperbound, Logger& log)
-        : in_(in), o_(*in.options), log_(log), running_ub_(upperbound), found_ub_(upperbound) {}
+        : in_(in), o_(*in.options), log_(log), running_ub_(upperbound) {}
 
     SearchResult run();
 
@@ -1027,11 +1106,6 @@ class Search {
     Frontier frontier_;
     PyNum running_ub_;
     PyNum running_lb_ = PyNum::integer(0);
-    // Smallest budget used by a -weakseed block expansion so far; running_ub_
-    // never exceeds it. found_ub_ is the smallest upper bound from the
-    // initial bound and leaves, ignoring that cap.
-    std::optional<PyNum> block_cap_;
-    PyNum found_ub_;
     std::uint64_t nexps_ = 0;
     std::uint64_t nsolves_ = 0;
 };
@@ -1106,18 +1180,6 @@ void Search::initial_frontier() {
 }
 
 bool Search::handle_child(ChildResult& c) {
-    if (c.cap && (!block_cap_ || *c.cap < *block_cap_)) {
-        block_cap_ = c.cap;
-        log_.line("BLOCK EXPANSION with budget " + c.cap->str());
-        if (*c.cap < running_ub_) {
-            log_.line("Capping upper bound from " + running_ub_.str() + " to " + c.cap->str());
-            running_ub_ = *c.cap;
-            if (gap_closed()) {
-                return true;
-            }
-            frontier_.prune(running_ub_, log_);
-        }
-    }
     if (c.solved) {
         ++nsolves_;
     }
@@ -1126,6 +1188,8 @@ bool Search::handle_child(ChildResult& c) {
         auto sorted_out = c.out;
         std::sort(sorted_out.begin(), sorted_out.end());
         run_out = " OUT " + py_list_str(sorted_out) + (c.need_in ? " needs IN" : "");
+    } else if (c.nosplit) {
+        run_out = " LEFTOVER";
     }
     log_.line("EVALUATED " + py_list_str(c.order_c) + "/" + py_list_str(c.order_a) + "/" +
               order_q_str(c.order_q) + " LB " + c.lb.str() + " (D " + c.dlb.str() + " EQ " +
@@ -1163,7 +1227,6 @@ bool Search::handle_child(ChildResult& c) {
             log_.line("Reducing upper bound from " + running_ub_.str() + " to " + c.dist->str());
         }
         running_ub_ = py_min(running_ub_, *c.dist);
-        found_ub_ = py_min(found_ub_, *c.dist);
         if (gap_closed()) {
             return true;
         }
@@ -1175,7 +1238,7 @@ bool Search::handle_child(ChildResult& c) {
                                            std::move(c.order_q), std::move(c.eqlbctx),
                                            std::move(c.disp_cache), *c.dist, *c.dist_ub,
                                            std::move(c.blocks), std::move(c.out), c.need_in,
-                                           o_.membership);
+                                           o_.membership, c.nosplit);
     if (!frontier_.insert(std::move(node), o_.lse)) {
         log_.line("        SUBSUMED");
     }
@@ -1280,10 +1343,6 @@ SearchResult Search::run() {
                   std::to_string(nexps_) + " nodes expanded, " + std::to_string(nsolves_) +
                   " solves.");
         log_.line("-------------------------------------------");
-    }
-    if (block_cap_ && *block_cap_ < found_ub_) {
-        log_.line("Block expansions capped the result at " + block_cap_->str() +
-                  "; smallest upper bound found " + found_ub_.str() + ".");
     }
     log_.line("Time to finish: " + py_float_repr(wall_seconds() - tstart) + "s");
     return result();

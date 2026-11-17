@@ -129,21 +129,21 @@ Blocks = Tuple[Tuple[int, int], ...]
 
 # Result of evaluating a child node in eval_child(): (isleaf, order_c,
 # order_a, order_q, lb, dlb, eqlb, dist, dist_ub, rem, winners, solved,
-# blocks, cap, out, need_in). cap is the budget of the block expansion that
-# produced the child (infinite for an ordinary child): see -weakseed. out and
+# blocks, nosplit, out, need_in). nosplit marks the leftover child of a block
+# expansion, which is expanded without a split: see -weakseed. out and
 # need_in are the open run's OUT set and whether it must gain another IN
 # before it can close: see -membership.
 ChildResult = Tuple[bool, EqlbCtx, DispCache, List[int], \
     List[int], Dict[int, QRange], float, float, float, Optional[float], \
-    Optional[float], List[int], Set[int], bool, Blocks, float, \
+    Optional[float], List[int], Set[int], bool, Blocks, bool, \
     Tuple[int, ...], bool]
 
 
 # Frontier node data shipped to expand_node(): (eqlbctx, order_c, order_a,
-# order_q, rem, winners, dist, blocks, out, need_in).
+# order_q, rem, winners, dist, blocks, out, need_in, nosplit).
 FNodeData = Tuple[EqlbCtx, DispCache, List[int], List[int], \
     Dict[int, QRange], List[int], Set[int], float, Blocks, \
-    Tuple[int, ...], bool]
+    Tuple[int, ...], bool, bool]
 
 
 # Width of the outcome-prefix digest. Signatures are retained for every
@@ -378,7 +378,7 @@ class TreeNode:
     # packed and rebuilt on access.
     __slots__ = ('id', '_order_c', '_order_a', '_order_q', \
         'dist', 'dist_ub', 'eqlbctx', 'disp_cache', 'sig', 'blocks', 'out', \
-        'need_in')
+        'need_in', 'nosplit')
 
     id: Optional[int]
     _order_c: PrefSeq
@@ -392,21 +392,26 @@ class TreeNode:
     blocks: Blocks
     out: Tuple[int, ...]
     need_in: bool
+    nosplit: bool
 
     def __init__(self, order_c: list[int], order_a: list[int], \
         order_q: dict[int, QRange], \
         eqlbctx: EqlbCtx, disp_cache: DispCache, \
         distance: Optional[float], dist_ub: Optional[float], \
         blocks: Blocks = (), out: Tuple[int, ...] = (), \
-        need_in: bool = False, membership: bool = False) -> None:
+        need_in: bool = False, membership: bool = False, \
+        nosplit: bool = False) -> None:
 
         self.id = None
         self.blocks = blocks
         self.out = out
         self.need_in = need_in
+        self.nosplit = nosplit
 
+        # A leftover node (-weakseed) shares its prefix with the node it
+        # came from, so it gets a signature of its own.
         extra = membership_extra(order_c, order_a, blocks, out, need_in) \
-            if membership else ()
+            if membership else ((2,) if nosplit else ())
         self.sig = outcome_signature(order_c, order_a, order_q, blocks, extra)
 
         self._order_c = pack_prefs(order_c)
@@ -2370,13 +2375,6 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
 
     membership = getattr(args, 'membership', False)
 
-    # Smallest budget used by a -weakseed block expansion so far. A block
-    # expansion with budget k covers only elections needing fewer than k
-    # changes, so running_ub never exceeds it. found_ub is the smallest
-    # upper bound from the initial bound and leaves, ignoring that cap.
-    block_cap = math.inf
-    found_ub = upperbound
-
     nexps = 0
     nsolves = 0
 
@@ -2575,7 +2573,7 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                     fn_order_a, fn.order_q, \
                     derive_rem(fn_order_c, candidates), \
                     derive_winners(fn_order_c, fn_order_a), fn.dist, \
-                    fn.blocks, fn.out, fn.need_in), running_ub))
+                    fn.blocks, fn.out, fn.need_in, fn.nosplit), running_ub))
 
             if pool is not None and getattr(args, "evalpara", False):
                 # Child-granularity parallelism: generate every popped node's
@@ -2599,26 +2597,8 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                 # note when MINLP not solved, the dist will be the heuristic LB; new set of continuing candidates; winners 
                 # so far in the child; a boolean indicating whether the MINLP was solved for the child.  
                 for isleaf, eqlbctx, disp_cache, node_order_c, node_order_a, node_order_q, lb, dlb, eqlb, dist, \
-                        dist_ub, new_rem, node_winners, solved, blocks, cap, out, need_in \
-                        in child_results:
-
-                    if cap < block_cap:
-                        block_cap = cap
-                        if log is not None:
-                            print("BLOCK EXPANSION with budget {}".format(cap), \
-                                file=log, flush=True)
-
-                        if cap < running_ub:
-                            if log is not None:
-                                print("Capping upper bound from {} to {}".format( \
-                                    running_ub, cap), file=log, flush=True)
-                            running_ub = cap
-
-                            if abs(running_ub - running_lb) <= agap:
-                                converged = True
-                                break
-
-                            frontier.prune(running_ub, log=log)
+                        dist_ub, new_rem, node_winners, solved, blocks, nosplit, out, \
+                        need_in in child_results:
 
                     if solved:
                         nsolves += 1
@@ -2627,7 +2607,8 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                         print("EVALUATED {}/{}/{} LB {} (D {} EQ {}){}".format( \
                             node_order_c, node_order_a, node_order_q, lb, dlb, eqlb, \
                             " OUT {}{}".format(sorted(out), " needs IN" if need_in else "") \
-                            if membership else ""), file=log, flush=True)
+                            if membership else (" LEFTOVER" if nosplit else "")), \
+                            file=log, flush=True)
 
                         if dist == None:
                             print("    DISTANCE None/Infeasible", file=log, \
@@ -2664,7 +2645,6 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                                   file=log, flush=True)
 
                         running_ub = min(running_ub, dist)  # update running_ub if possible
-                        found_ub = min(found_ub, dist)
 
                         if abs(running_ub - running_lb) <= agap:
                             converged = True
@@ -2675,7 +2655,7 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                         # Context caches are stored with each node so they can be used by its children
                         newn = TreeNode(node_order_c, node_order_a, node_order_q, \
                                         eqlbctx, disp_cache, dist, dist_ub, blocks, \
-                                        out, need_in, membership)
+                                        out, need_in, membership, nosplit)
 
                         idx = frontier.insert(newn, lse=args.lse, log=log)
 
@@ -2741,10 +2721,6 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                 running_lb, running_ub, nexps, nsolves), file=log, flush=True)
             print("-------------------------------------------", file=log, \
                   flush=True)
-
-    if log != None and block_cap < found_ub:
-        print("Block expansions capped the result at {}; smallest upper "
-              "bound found {}.".format(block_cap, found_ub), file=log)
 
     if log != None:
         print("Time to finish: {}s".format(time.time() - tstart), file=log)
@@ -2936,22 +2912,27 @@ def eval_child(parent_dist: float, eqlbctx: EqlbCtx, disp_cache: DispCache, \
     node_order_q: dict[int, QRange], node_winners: set[int], rem: list[int], \
     isleaf: bool, running_ub: float, \
     precomputed_elim_tallies: Optional[Any] = None, blocks: Blocks = (), \
-    cap: float = math.inf, out: Tuple[int, ...] = (), need_in: bool = False, \
+    nosplit: bool = False, out: Tuple[int, ...] = (), need_in: bool = False, \
     open_run: bool = False) -> ChildResult:
     """
         Evaluates one child (see _eval_child, or eval_open_run for a
         -membership child whose run is still open) and adds its blocks,
-        the budget of the block expansion that produced it, and its OUT
-        set and need_in flag to the result.
+        its nosplit flag, and its OUT set and need_in flag to the result.
+        A leftover child (nosplit) is the parent again with parent_dist as
+        its bound, so nothing is computed for it.
     """
-    if open_run:
+    if nosplit:
+        res: tuple = (False, eqlbctx, disp_cache, node_order_c, node_order_a, \
+            node_order_q, parent_dist, 0, 0, parent_dist, parent_dist, rem, \
+            node_winners, False)
+    elif open_run:
         res = eval_open_run(parent_dist, eqlbctx, node_order_c, node_order_a, \
             node_order_q, node_winners, rem, out)
     else:
         res = _eval_child(parent_dist, eqlbctx, disp_cache, node_order_c, \
             node_order_a, node_order_q, node_winners, rem, isleaf, running_ub, \
             precomputed_elim_tallies, tuple(blocks))
-    return res + (tuple(blocks), cap, tuple(out), need_in)
+    return res + (tuple(blocks), nosplit, tuple(out), need_in)
 
 
 def run_start_of(order_a: Sequence[int]) -> int:
@@ -3034,6 +3015,39 @@ def run_backcompute(st: RunState, order_c: list[int], order_a: list[int], \
     return val
 
 
+def whole(x: float) -> float:
+    """ Changed ballots are whole: a bound of 3.2 means at least 4. """
+    return x if math.isinf(x) else max(0, math.ceil(x - 1e-6))
+
+
+def run_last_lb(st: RunState, IN: frozenset, deficit_sum: float) -> float:
+    """
+        -membership: bound for a closed run from its last elimination. One
+        candidate l of IN goes last, with the rest of IN gone, so that
+        round's tallies are known for each l. Each l gets the bounds an
+        ordered elimination round gets, and the least over l holds whichever
+        went last.
+    """
+    assert _CTX is not None
+    args, quota = _CTX[5], _CTX[6]
+    others = [c for c in st.standing if c not in IN]
+    best = math.inf
+    for l in sorted(IN):
+        t = st.last_round_tallies(IN, l).tolist()
+        gaps = [t[l] - t[c] for c in others]
+        over = [max(0, t[c] - quota) for c in others]
+        lb = max(0, t[l] - quota, 0.5 * max(gaps), max(over))
+        if args.sumnq:
+            lb = max(lb, sum(over) + max(0, t[l] - quota))
+        if args.multielim:
+            lb = max(lb, multi_elim_lb(gaps, deficit_sum))
+        if args.elimnq:
+            lb = max(lb, elim_nq_lb([t[l] - min(t[c], quota) for c in others], \
+                sum(over), deficit_sum))
+        best = min(best, lb)
+    return best
+
+
 def blank_disp_cache(N: int) -> DispCache:
     """
         A displacement cache with nothing carried over: the bound then
@@ -3073,10 +3087,7 @@ def eval_open_run(parent_dist: float, eqlbctx: EqlbCtx, \
             for i in range(rs))
         if not changed:
             dlb = st.dlb(IN, winner_set, changed)
-    # Changed ballots are whole: a bound of 3.2 means at least 4. The parts
-    # are reported the same way.
-    def whole(x: float) -> float:
-        return x if math.isinf(x) else max(0, math.ceil(x - 1e-6))
+    # The parts are reported in whole ballots too.
     fam, dlb = whole(fam), whole(dlb)
     lb = max(parent_dist, fam, dlb)
     return (False, eqlbctx, blank_disp_cache(ncands), node_order_c, \
@@ -3488,7 +3499,7 @@ def generate_children(fnode_data: FNodeData, running_ub: float) -> list:
     ballots, _, candidates, winner_set, ncands, args, _, _, _, _ = _CTX
 
     eqlbctx, disp_cache, forder_c, forder_a, forder_q, frem, fwinners, fdist, \
-        fblocks, fout, fneed_in = fnode_data
+        fblocks, fout, fneed_in, fnosplit = fnode_data
 
     # Put back what TreeNode did not store, before anything reads it: the
     # children resume both walks from this context.
@@ -3508,8 +3519,9 @@ def generate_children(fnode_data: FNodeData, running_ub: float) -> list:
             forder_q, fwinners, fblocks, fout, fneed_in, running_ub)
 
     # -weakseed: a split to expand this node with, as blocks of eliminations.
+    # A leftover node is expanded normally.
     split = weak_seed_split(forder_c, forder_a, forder_q, running_ub) \
-        if getattr(args, 'weakseed', False) else None
+        if getattr(args, 'weakseed', False) and not fnosplit else None
 
     children: list[tuple[float, EqlbCtx, DispCache, list[int], list[int], \
         dict[int, QRange], set[int], list[int], bool, float, Optional[Any], \
@@ -3552,13 +3564,9 @@ def generate_children(fnode_data: FNodeData, running_ub: float) -> list:
                 eqlbctx.gone_set, eqlbctx.transfer, eqlbctx.winners, ncands)
 
     if split is not None:
-        block_specs = block_children(split, fdist, eqlbctx, disp_cache, \
-            forder_c, forder_a, forder_q, frem, fwinners, fblocks, running_ub, \
+        return block_children(split, fdist, eqlbctx, disp_cache, forder_c, \
+            forder_a, forder_q, frem, fwinners, fblocks, running_ub, \
             elim_tallies)
-        # With no block children nothing would carry the split's budget
-        # to the search, so the node is expanded normally instead.
-        if block_specs:
-            return block_specs
 
     # Add a candidate to the end of the outcome prefix represented
     # by the selected node. That candidate can either be seated or
@@ -3606,7 +3614,7 @@ def generate_children(fnode_data: FNodeData, running_ub: float) -> list:
             if o == 0:
                 children.append((fdist, eqlbctx, disp_cache, node_order_c, node_order_a, \
                     forder_q, node_winners, new_rem, isleaf, running_ub, elim_tallies, \
-                    fblocks, math.inf))
+                    fblocks, False))
             else:
                 if args.useqprefix:
                     # Quota-round variants for r: any round in the run of
@@ -3631,7 +3639,7 @@ def generate_children(fnode_data: FNodeData, running_ub: float) -> list:
                         node_order_q = {**forder_q, r : (i, i)}
                         children.append((fdist, eqlbctx, disp_cache, node_order_c, node_order_a, \
                             node_order_q, node_winners, new_rem, isleaf, running_ub, elim_tallies, \
-                            fblocks, math.inf))
+                            fblocks, False))
                 else:
                     LAST_ROUND = compute_last_round(node_order_c, \
                         node_order_a, args.seats, ncands)
@@ -3640,7 +3648,7 @@ def generate_children(fnode_data: FNodeData, running_ub: float) -> list:
                         node_winners, order_c_index)
                     children.append((fdist, eqlbctx, disp_cache, node_order_c, node_order_a, \
                         node_order_q, node_winners, new_rem, isleaf, running_ub, elim_tallies, \
-                        fblocks, math.inf))
+                        fblocks, False))
 
     return children
 
@@ -3693,7 +3701,7 @@ def refine_children(fdist: float, forder_c: list[int], forder_a: list[int], \
         blocks = tuple(sorted(blocks))
         children.append((fdist, blank_ctx, blank_disp_cache(ncands), order_c, \
             list(forder_a), forder_q, set(fwinners), rem, True, running_ub, \
-            None, blocks, math.inf, (), False, False))
+            None, blocks, False, (), False, False))
     return children
 
 
@@ -3734,6 +3742,13 @@ def membership_children(fdist: float, eqlbctx: EqlbCtx, forder_c: list[int], \
     standing = [c for c in st.standing if c not in IN]
     children = []
 
+    def closed_dist(final_in: set) -> float:
+        # A closed run of two or more also has its last elimination's bound.
+        if len(final_in) < 2:
+            return fdist
+        return max(fdist, whole(run_last_lb(st, frozenset(final_in), \
+            eqlbctx.deficit_sum)))
+
     undecided = [c for c in st.order if c not in IN and c not in OUT]
     if undecided:
         c = undecided[0]
@@ -3746,24 +3761,25 @@ def membership_children(fdist: float, eqlbctx: EqlbCtx, forder_c: list[int], \
         if len(rem) == seats_left:
             # Everyone left is seated: the count is over.
             if winner_set - fwinners != set(rem):
-                children.append((fdist, eqlbctx, blank, forder_c + [c], \
-                    forder_a + [0], forder_q, set(fwinners), rem, True, \
-                    running_ub, elim_tallies, closed_blocks(blocks), math.inf, \
-                    (), False, False))
+                children.append((closed_dist(IN | {c}), eqlbctx, blank, \
+                    forder_c + [c], forder_a + [0], forder_q, set(fwinners), \
+                    rem, True, running_ub, elim_tallies, \
+                    closed_blocks(blocks), False, (), False, False))
         elif len(rem) > seats_left:
             children.append((fdist, eqlbctx, blank, forder_c + [c], \
                 forder_a + [0], forder_q, set(fwinners), rem, False, \
-                running_ub, elim_tallies, blocks, math.inf, \
+                running_ub, elim_tallies, blocks, False, \
                 tuple(sorted(OUT)), False, True))
         children.append((fdist, eqlbctx, blank, forder_c, forder_a, forder_q, \
             set(fwinners), standing, False, running_ub, elim_tallies, fblocks, \
-            math.inf, tuple(sorted(OUT | {c})), True, True))
+            False, tuple(sorted(OUT | {c})), True, True))
 
     if fneed_in:
         return children
 
     # Close the run with exactly IN eliminated and seat someone, as the
     # ordinary search seats a candidate.
+    close_dist = closed_dist(IN)
     for r in [c.num for c in candidates if c.num in set(standing)]:
         node_order_c = forder_c + [r]
         rem = [x for x in standing if x != r]
@@ -3795,10 +3811,10 @@ def membership_children(fdist: float, eqlbctx: EqlbCtx, forder_c: list[int], \
             minqr = forder_q[forder_c[-1]][0]
         for i in range(LENF, minqr - 1, -1):
             node_order_q = {**forder_q, r: (i, i)}
-            children.append((fdist, eqlbctx, blank, node_order_c, node_order_a, \
-                node_order_q, node_winners, new_rem, isleaf, running_ub, \
-                elim_tallies, closed_blocks(fblocks), math.inf, (), False, \
-                False))
+            children.append((close_dist, eqlbctx, blank, node_order_c, \
+                node_order_a, node_order_q, node_winners, new_rem, isleaf, \
+                running_ub, elim_tallies, closed_blocks(fblocks), False, (), \
+                False, False))
     return children
 
 
@@ -3811,8 +3827,10 @@ def block_children(split: WeakSplit, fdist: float, eqlbctx: EqlbCtx, \
         strong/weak/other split. There is one child per subset O' of the
         other candidates: the node's prefix followed by the weak candidates
         and O' eliminated as one block, smallest tally first. The block is
-        recorded in the child's blocks, and split.k, the budget the split
-        proves, goes with every child.
+        recorded in the child's blocks. These cover the elections with fewer
+        than split.k changed ballots. The rest are left to a leftover child:
+        the node again, with at least split.k (in whole ballots) as its
+        bound, to be expanded normally.
     """
     assert _CTX is not None
     candidates, winner_set, args = _CTX[2], _CTX[3], _CTX[5]
@@ -3836,7 +3854,11 @@ def block_children(split: WeakSplit, fdist: float, eqlbctx: EqlbCtx, \
             blocks = fblocks + ((start, start + len(block)),)
             children.append((fdist, eqlbctx, disp_cache, forder_c + block, \
                 forder_a + [0] * len(block), forder_q, set(fwinners), rem, \
-                isleaf, running_ub, elim_tallies, blocks, split.k))
+                isleaf, running_ub, elim_tallies, blocks, False))
+
+    children.append((max(fdist, whole(split.k)), eqlbctx, disp_cache, \
+        list(forder_c), list(forder_a), forder_q, set(fwinners), list(frem), \
+        False, running_ub, elim_tallies, fblocks, True))
     return children
 
 

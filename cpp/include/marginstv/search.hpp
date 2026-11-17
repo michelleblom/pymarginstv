@@ -58,8 +58,9 @@ struct ChildSpec {
     bool isleaf = false;
     PyNum running_ub;
     Blocks blocks;
-    // Budget of the -weakseed block expansion that produced the child.
-    std::optional<PyNum> cap;
+    // -weakseed: the leftover child of a block expansion. It is the parent
+    // again with parent_dist as its bound, and is expanded without a split.
+    bool nosplit = false;
     // -membership: the open run's OUT set, whether it needs another IN
     // before it can close, and whether the child's run is still open.
     std::vector<Cand> out;
@@ -81,7 +82,7 @@ struct ChildResult {
     std::optional<PyNum> dist_ub;
     bool solved = false;
     Blocks blocks;
-    std::optional<PyNum> cap;
+    bool nosplit = false;
     std::vector<Cand> out;
     bool need_in = false;
 };
