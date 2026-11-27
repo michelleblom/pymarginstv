@@ -313,6 +313,37 @@ bool refinable(const Blocks& blocks) {
                        [](const auto& b) { return b.second - b.first > 1; });
 }
 
+// -membership without -nominlps: whether the merged MINLP of an outcome is
+// the same for every order of its blocks (merge_solvable in stvtree.py).
+bool merge_solvable(const std::vector<int>& order_a, const Blocks& blocks) {
+    const auto e = static_cast<int>(order_a.size());
+    auto s = e;
+    while (s > 0 && order_a[static_cast<std::size_t>(s - 1)] == 0) {
+        --s;
+    }
+    const auto inside = [&](int i) {
+        return std::any_of(blocks.begin(), blocks.end(), [&](const auto& b) {
+            return b.second - b.first > 1 && b.first <= i && i < b.second;
+        });
+    };
+    if (e - s >= 3) {
+        return !inside(e - 1);
+    }
+    if (e - s == 2) {
+        return !inside(s) && !inside(s + 1);
+    }
+    return true;
+}
+
+// -membership without -nominlps: whether an outcome gets its merged MINLP
+// solved when it reaches the top of the frontier (to_solve in stvtree.py).
+bool to_solve(const std::vector<int>& order_a, const Blocks& blocks, bool refined) {
+    if (!refinable(blocks)) {
+        return true;
+    }
+    return !refined && merge_solvable(order_a, blocks);
+}
+
 // RunState of the most recent runs, keyed by their prefix (run_state in
 // stvtree.py), shared by all threads.
 std::mutex g_runs_mutex;
@@ -574,6 +605,35 @@ Expansion membership_expansion(const SearchInputs& in, const TreeNode& node,
         winners.set(w);
     }
     if (membership_complete(in, forder_c, forder_a)) {
+        // Without -nominlps an outcome is first solved (see to_solve), then
+        // split while it has blocks of two or more.
+        if (!o.nominlps && !node.solved && to_solve(forder_a, node.blocks, node.refined)) {
+            Expansion ex;
+            ex.eqlbctx = blank_eqlb(n);
+            ex.disp_cache = blank_disp(n);
+            CandSet placed(n);
+            for (const auto c : forder_c) {
+                placed.set(c);
+            }
+            ChildSpec spec;
+            spec.parent_dist = node.dist;
+            spec.order_c = forder_c;
+            spec.order_a = forder_a;
+            spec.order_q = node.order_q;
+            spec.winners = winners;
+            for (int c = 0; c < n; ++c) {
+                if (!placed.test(c)) {
+                    spec.rem.push_back(c);
+                }
+            }
+            spec.isleaf = true;
+            spec.running_ub = running_ub;
+            spec.blocks = node.blocks;
+            spec.refined = node.refined;
+            spec.solve = true;
+            ex.children.push_back(std::move(spec));
+            return ex;
+        }
         return refine_expansion(in, node, forder_c, forder_a, winners, running_ub);
     }
     const auto& forder_q = node.order_q;
@@ -1032,7 +1092,12 @@ ChildResult eval_child(const SearchInputs& in, const Expansion& ex, const ChildS
 
     // Solve a leaf always, an internal node only under -allminlps, and
     // nothing under -nominlps.
-    const auto skipsolve = o.nominlps || !(o.allminlps || spec.isleaf);
+    auto skipsolve = o.nominlps || !(o.allminlps || spec.isleaf);
+    // -membership: an outcome is solved only when it reaches the top of the
+    // frontier (spec.solve), not when it is first generated.
+    if (o.membership) {
+        skipsolve = o.nominlps || !(spec.isleaf && spec.solve);
+    }
     if (lowerbound >= spec.running_ub || skipsolve) {
         res.dist = lowerbound;
         res.dist_ub = lowerbound;
@@ -1327,15 +1392,20 @@ bool Search::handle_child(ChildResult& c) {
         return false;
     }
 
-    if (c.isleaf && (o_.membership || o_.weakseed) && refinable(c.blocks)) {
-        // A complete outcome bounded only by its blocks goes to the frontier
-        // and is refined when it reaches the top.
-        log_.line("        LEAF TO REFINE");
+    if (c.isleaf && (o_.membership || o_.weakseed) &&
+        (refinable(c.blocks) || (o_.membership && !o_.nominlps && !c.solved))) {
+        // A complete outcome bounded only by its blocks, or (without
+        // -nominlps) one whose merged MINLP is still to be solved, goes to
+        // the frontier and is solved or refined when it reaches the top.
+        log_.line(o_.membership && !o_.nominlps && !c.solved &&
+                          to_solve(c.order_a, c.blocks, c.refined)
+                      ? "        LEAF TO SOLVE"
+                      : "        LEAF TO REFINE");
         auto node = std::make_unique<TreeNode>(std::move(c.order_c), std::move(c.order_a),
                                                std::move(c.order_q), std::move(c.eqlbctx),
                                                std::move(c.disp_cache), *c.dist, *c.dist_ub,
                                                std::move(c.blocks), std::move(c.out), c.need_in,
-                                               true, c.refined);
+                                               true, c.refined, c.solved);
         if (!frontier_.insert(std::move(node), o_.lse)) {
             log_.line("        SUBSUMED");
         }

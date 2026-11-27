@@ -151,7 +151,8 @@ if __name__ == "__main__":
     # Input: search each run of eliminations between seatings by deciding,
     # one candidate at a time, whether it is eliminated in the run or still
     # standing when it ends, so a node covers every order of the run's
-    # eliminations (needs -useqprefix, -eqlbc and -nominlps).
+    # eliminations (needs -useqprefix, -eqlbc, and -nominlps or -m; with -m,
+    # merged MINLPs are solved at outcomes only).
     parser.add_argument('-membership', action='store_true', default=False)
 
     # Input: with -membership or -weakseed, when a complete outcome is first

@@ -93,6 +93,8 @@ struct ChildSpec {
     bool open_run = false;
     // A leaf made by refining a block: see refine_expansion.
     bool refined = false;
+    // -membership without -nominlps: solve this outcome's merged MINLP.
+    bool solve = false;
 };
 
 struct ChildResult {

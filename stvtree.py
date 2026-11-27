@@ -141,10 +141,10 @@ ChildResult = Tuple[bool, EqlbCtx, DispCache, List[int], \
 
 
 # Frontier node data shipped to expand_node(): (eqlbctx, order_c, order_a,
-# order_q, rem, winners, dist, blocks, out, need_in, refined).
+# order_q, rem, winners, dist, blocks, out, need_in, refined, solved).
 FNodeData = Tuple[EqlbCtx, DispCache, List[int], List[int], \
     Dict[int, QRange], List[int], Set[int], float, Blocks, \
-    Tuple[int, ...], bool, bool]
+    Tuple[int, ...], bool, bool, bool]
 
 
 # Width of the outcome-prefix digest. Signatures are retained for every
@@ -379,7 +379,7 @@ class TreeNode:
     # packed and rebuilt on access.
     __slots__ = ('id', '_order_c', '_order_a', '_order_q', \
         'dist', 'dist_ub', 'eqlbctx', 'disp_cache', 'sig', 'blocks', 'out', \
-        'need_in', 'refined')
+        'need_in', 'refined', 'solved')
 
     id: Optional[int]
     _order_c: PrefSeq
@@ -394,6 +394,7 @@ class TreeNode:
     out: Tuple[int, ...]
     need_in: bool
     refined: bool   # made by refining a block (see refine_children)
+    solved: bool    # -membership: its bound includes its merged MINLP
 
     def __init__(self, order_c: list[int], order_a: list[int], \
         order_q: dict[int, QRange], \
@@ -401,13 +402,14 @@ class TreeNode:
         distance: Optional[float], dist_ub: Optional[float], \
         blocks: Blocks = (), out: Tuple[int, ...] = (), \
         need_in: bool = False, membership: bool = False, \
-        refined: bool = False) -> None:
+        refined: bool = False, solved: bool = False) -> None:
 
         self.id = None
         self.blocks = blocks
         self.out = out
         self.need_in = need_in
         self.refined = refined
+        self.solved = solved
 
         extra = membership_extra(order_c, order_a, blocks, out, need_in) \
             if membership else ()
@@ -2493,11 +2495,14 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
         raise SystemExit("-weakseed needs -useqprefix, -eqlb or -eqlbc, "
                          "and -nominlps")
     # -membership resumes the bound walk from where each run starts (-eqlbc)
-    # and has open-run bounds for the quota-in-prefix mode only.
+    # and has open-run bounds for the quota-in-prefix mode only. Without
+    # -nominlps it solves merged MINLPs (-m) at outcomes only.
     if getattr(args, 'membership', False) and not (args.useqprefix and \
-        args.eqlbc and args.nominlps and not getattr(args, 'weakseed', False)):
+        args.eqlbc and (args.nominlps or args.m) and not args.allminlps \
+        and not getattr(args, 'weakseed', False)):
         raise SystemExit("-membership needs -useqprefix, -eqlbc and "
-                         "-nominlps, and cannot be combined with -weakseed")
+                         "-nominlps or -m, and cannot be combined with "
+                         "-allminlps or -weakseed")
 
     initargs = (ballots, ballot_metadata, lite_cands, winner_set, ncands, args, quota, \
         tot_ballots, list(order_c), list(order_a))
@@ -2669,7 +2674,8 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                     fn_order_a, fn.order_q, \
                     derive_rem(fn_order_c, candidates), \
                     derive_winners(fn_order_c, fn_order_a), fn.dist, \
-                    fn.blocks, fn.out, fn.need_in, fn.refined), running_ub))
+                    fn.blocks, fn.out, fn.need_in, fn.refined, fn.solved), \
+                    running_ub))
 
             if pool is not None and getattr(args, "evalpara", False):
                 # Child-granularity parallelism: generate every popped node's
@@ -2739,16 +2745,23 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                             print("        PRUNED!", file=log, flush=True)
                         continue
 
-                    if isleaf and (membership or weakseed) and refinable(blocks):
-                        # A complete outcome bounded only by its blocks. It
-                        # goes to the frontier, and is refined when it
-                        # reaches the top rather than taken as final. Its
-                        # signature keeps the order of its eliminations.
+                    if isleaf and (membership or weakseed) and \
+                        (refinable(blocks) or \
+                        (membership and not args.nominlps and not solved)):
+                        # A complete outcome bounded only by its blocks, or
+                        # (without -nominlps) one whose merged MINLP is still
+                        # to be solved. It goes to the frontier, and is solved
+                        # or refined when it reaches the top rather than taken
+                        # as final. Its signature keeps the order of its
+                        # eliminations.
                         if log != None:
-                            print("        LEAF TO REFINE", file=log, flush=True)
+                            print("        LEAF TO SOLVE" if membership and \
+                                not args.nominlps and not solved and \
+                                to_solve(node_order_a, blocks, refined) \
+                                else "        LEAF TO REFINE", file=log, flush=True)
                         newn = TreeNode(node_order_c, node_order_a, node_order_q, \
                                         eqlbctx, disp_cache, dist, dist_ub, blocks, \
-                                        out, need_in, True, refined)
+                                        out, need_in, True, refined, solved)
                         idx = frontier.insert(newn, lse=args.lse, log=log)
                         if log is not None and idx is None:
                             print("        SUBSUMED", file=log, flush=True)
@@ -3047,12 +3060,14 @@ def eval_child(parent_dist: float, eqlbctx: EqlbCtx, disp_cache: DispCache, \
     isleaf: bool, running_ub: float, \
     precomputed_elim_tallies: Optional[Any] = None, blocks: Blocks = (), \
     cap: float = math.inf, out: Tuple[int, ...] = (), need_in: bool = False, \
-    open_run: bool = False, refined: bool = False) -> ChildResult:
+    open_run: bool = False, refined: bool = False, solve: bool = False) \
+    -> ChildResult:
     """
         Evaluates one child (see _eval_child, or eval_open_run for a
         -membership child whose run is still open) and adds its blocks,
         the budget of the block expansion that produced it, and its OUT
-        set and need_in flag to the result.
+        set and need_in flag to the result. solve: a -membership outcome
+        whose merged MINLP is to be solved.
     """
     if open_run:
         res = eval_open_run(parent_dist, eqlbctx, node_order_c, node_order_a, \
@@ -3060,7 +3075,7 @@ def eval_child(parent_dist: float, eqlbctx: EqlbCtx, disp_cache: DispCache, \
     else:
         res = _eval_child(parent_dist, eqlbctx, disp_cache, node_order_c, \
             node_order_a, node_order_q, node_winners, rem, isleaf, running_ub, \
-            precomputed_elim_tallies, tuple(blocks), refined)
+            precomputed_elim_tallies, tuple(blocks), refined, solve)
     return res + (tuple(blocks), cap, tuple(out), need_in, refined)
 
 
@@ -3198,7 +3213,8 @@ def _eval_child(parent_dist: float, eqlbctx: EqlbCtx, disp_cache: DispCache, nod
                node_order_a: list[int], node_order_q: dict[int, QRange], \
                node_winners: set[int], rem: list[int], isleaf: bool, \
                running_ub: float, precomputed_elim_tallies: Optional[Any] = None, \
-               blocks: Blocks = (), refined: bool = False) -> tuple:
+               blocks: Blocks = (), refined: bool = False, \
+               solve: bool = False) -> tuple:
     # precomputed_elim_tallies is whatever generate_children computed once for
     # this node under -prec_et, and the two prefix variants carry different
     # payloads: a single list of round tallies for the quota-in-prefix bound, a
@@ -3299,6 +3315,10 @@ def _eval_child(parent_dist: float, eqlbctx: EqlbCtx, disp_cache: DispCache, nod
     # Solve a leaf always, an internal node only under -allminlps, and nothing
     # under -nominlps.
     skipsolve: bool = args.nominlps or not (args.allminlps or isleaf)
+    # -membership: an outcome is solved only when it reaches the top of the
+    # frontier (solve), not when it is first generated.
+    if getattr(args, 'membership', False):
+        skipsolve = args.nominlps or not (isleaf and solve)
 
     if lowerbound >= running_ub or skipsolve:
         return (isleaf, _eqlbctx, _disp_cache, node_order_c, node_order_a, node_order_q, lowerbound, \
@@ -3599,7 +3619,7 @@ def generate_children(fnode_data: FNodeData, running_ub: float) -> list:
     ballots, _, candidates, winner_set, ncands, args, _, _, _, _ = _CTX
 
     eqlbctx, disp_cache, forder_c, forder_a, forder_q, frem, fwinners, fdist, \
-        fblocks, fout, fneed_in, frefined = fnode_data
+        fblocks, fout, fneed_in, frefined, fsolved = fnode_data
 
     # Put back what TreeNode did not store, before anything reads it: the
     # children resume both walks from this context.
@@ -3616,7 +3636,8 @@ def generate_children(fnode_data: FNodeData, running_ub: float) -> list:
     # candidate (IN or OUT) or close the run and seat someone.
     if getattr(args, 'membership', False):
         return membership_children(fdist, eqlbctx, forder_c, forder_a, \
-            forder_q, fwinners, fblocks, fout, fneed_in, running_ub, frefined)
+            forder_q, fwinners, fblocks, fout, fneed_in, running_ub, frefined, \
+            fsolved)
 
     # -weakseed: a complete outcome on the frontier is one to refine.
     if getattr(args, 'weakseed', False) and \
@@ -3778,6 +3799,42 @@ def closed_blocks(blocks: Blocks) -> Blocks:
     return tuple(b for b in blocks if b[1] - b[0] > 1)
 
 
+def merge_solvable(order_a: Sequence[int], blocks: Blocks) -> bool:
+    """
+        -membership without -nominlps: whether the merged MINLP of an outcome
+        is the same for every order of its blocks (see merge_outcome). Each
+        run of eliminations followed by a seating becomes one merged
+        candidate, so its order does not matter. The final run is merged
+        except its last candidate when it has three or more eliminations,
+        and not merged at all when it has two: there the candidates the
+        model keeps apart must not be inside a block of two or more.
+    """
+    e = len(order_a)
+    s = e
+    while s > 0 and order_a[s - 1] == 0:
+        s -= 1
+    inside = {i for s_, e_ in blocks if e_ - s_ > 1 for i in range(s_, e_)}
+    if e - s >= 3:
+        return e - 1 not in inside
+    if e - s == 2:
+        return s not in inside and s + 1 not in inside
+    return True
+
+
+def to_solve(order_a: Sequence[int], blocks: Blocks, refined: bool) -> bool:
+    """
+        -membership without -nominlps: whether an outcome gets its merged
+        MINLP solved when it reaches the top of the frontier. A fully ordered
+        outcome does, and its result is final. An outcome with blocks does
+        when its merged MINLP is the same for every order of its blocks and
+        it was not made by refining; the result only raises its bound, and
+        it is refined later.
+    """
+    if not refinable(blocks):
+        return True
+    return not refined and merge_solvable(order_a, blocks)
+
+
 def refinable(blocks: Blocks) -> bool:
     """ A leaf can be refined while one of its blocks holds two or more. """
     return any(e - s > 1 for s, e in blocks)
@@ -3858,7 +3915,7 @@ def refine_children(fdist: float, forder_c: list[int], forder_a: list[int], \
 def membership_children(fdist: float, eqlbctx: EqlbCtx, forder_c: list[int], \
     forder_a: list[int], forder_q: dict[int, QRange], fwinners: set[int], \
     fblocks: Blocks, fout: Tuple[int, ...], fneed_in: bool, \
-    running_ub: float, frefined: bool = False) -> list:
+    running_ub: float, frefined: bool = False, fsolved: bool = False) -> list:
     """
         -membership: eval_child argument tuples for a node whose run of
         eliminations is open. The run's eliminations so far (IN) are the
@@ -3879,6 +3936,15 @@ def membership_children(fdist: float, eqlbctx: EqlbCtx, forder_c: list[int], \
     assert _CTX is not None
     _, _, candidates, winner_set, ncands, args, _, _, _, _ = _CTX
     if membership_complete(forder_c, forder_a):
+        # Without -nominlps an outcome is first solved (see to_solve), then
+        # split while it has blocks of two or more.
+        if not args.nominlps and not fsolved and \
+            to_solve(forder_a, fblocks, frefined):
+            rem = [c for c in range(ncands) if c not in set(forder_c)]
+            return [(fdist, EqlbCtx(ncands, {}, 0, 0, 0, [0] * ncands, set(), \
+                [], set(), {}, 0), blank_disp_cache(ncands), list(forder_c), \
+                list(forder_a), forder_q, set(fwinners), rem, True, running_ub, \
+                None, fblocks, math.inf, (), False, False, frefined, True)]
         return refine_children(fdist, forder_c, forder_a, forder_q, fwinners, \
             fblocks, running_ub, frefined)
     rs = run_start_of(forder_a)

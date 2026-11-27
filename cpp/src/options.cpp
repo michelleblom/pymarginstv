@@ -63,11 +63,13 @@ Options parse_options(const std::vector<std::string>& argv) {
         throw std::invalid_argument("-weakseed needs -useqprefix, -eqlb or -eqlbc, and -nominlps");
     }
     // -membership resumes the bound walk where each run starts (-eqlbc) and
-    // has open-run bounds for the quota-in-prefix mode only.
-    if (o.membership && !(o.useqprefix && o.eqlbc && o.nominlps && !o.weakseed)) {
+    // has open-run bounds for the quota-in-prefix mode only. Without
+    // -nominlps it solves merged MINLPs (-m) at outcomes only.
+    if (o.membership && !(o.useqprefix && o.eqlbc && (o.nominlps || o.merge) && !o.allminlps &&
+                          !o.weakseed)) {
         throw std::invalid_argument(
-            "-membership needs -useqprefix, -eqlbc and -nominlps, and cannot be combined with "
-            "-weakseed");
+            "-membership needs -useqprefix, -eqlbc, and -nominlps or -m, and cannot be combined "
+            "with -allminlps or -weakseed");
     }
     return o;
 }
