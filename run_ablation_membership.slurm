@@ -18,8 +18,11 @@
 #   senate 2025 Senate: 6 states and the 2 territories, 48 tasks, e.g.
 #            sbatch --array=0-47 --cpus-per-task=64 --time=0-11:00:00 \
 #                --export=ALL,SET=senate,PC=64,LIMIT=36000 run_ablation_membership.slurm
-# PC (nodes expanded per step, default 16) and LIMIT (search limit in
-# seconds, default 7200) can be set with --export. Keep --cpus-per-task
+# BIN (the program), PC (nodes expanded per step, default 16) and LIMIT
+# (search limit in seconds, default 7200) can be set with --export, e.g.
+#   --export=ALL,BIN=$HOME/sz64/membership-dive-w-order/cpp/build/marginstv
+# A build without -norefine and MINLP support (membership-dive) can run
+# only M0 and M1: add --array=0,1,6,7,... to pick those tasks. Keep --cpus-per-task
 # about equal to PC.
 
 #SBATCH --job-name=memablation
@@ -46,7 +49,8 @@
 #SBATCH --error=memablation-%A_%a.err
 
 
-BIN=$HOME/sz64/membership-minlp/cpp/build/marginstv
+# Program to run; any build of membership-minlp (or later) has every setting.
+BIN=${BIN:-$HOME/sz64/membership-minlp/cpp/build/marginstv}
 DATA=$HOME/sz64_scratch/data
 PC=${PC:-16}
 LIMIT=${LIMIT:-7200}
