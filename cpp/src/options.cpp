@@ -17,6 +17,7 @@ Options parse_options(const std::vector<std::string>& argv) {
         {"-multielim", &o.multielim}, {"-sumnq", &o.sumnq},
         {"-elimnq", &o.elimnq},     {"-weakseed", &o.weakseed},
         {"-membership", &o.membership}, {"-dive", &o.dive},
+        {"-norefine", &o.norefine},
     };
     const std::map<std::string, std::function<void(const std::string&)>> values = {
         {"-d", [&](const std::string& v) { o.data = v; }},
@@ -70,6 +71,9 @@ Options parse_options(const std::vector<std::string>& argv) {
         throw std::invalid_argument(
             "-membership needs -useqprefix, -eqlbc, and -nominlps or -m, and cannot be combined "
             "with -allminlps or -weakseed");
+    }
+    if (o.norefine && !o.membership) {
+        throw std::invalid_argument("-norefine needs -membership");
     }
     return o;
 }

@@ -1392,8 +1392,11 @@ bool Search::handle_child(ChildResult& c) {
         return false;
     }
 
+    const auto norefine = o_.membership && o_.norefine;
     if (c.isleaf && (o_.membership || o_.weakseed) &&
-        (refinable(c.blocks) || (o_.membership && !o_.nominlps && !c.solved))) {
+        ((refinable(c.blocks) && !norefine) ||
+         (o_.membership && !o_.nominlps && !c.solved &&
+          (!norefine || to_solve(c.order_a, c.blocks, c.refined))))) {
         // A complete outcome bounded only by its blocks, or (without
         // -nominlps) one whose merged MINLP is still to be solved, goes to
         // the frontier and is solved or refined when it reaches the top.

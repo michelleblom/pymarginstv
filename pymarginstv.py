@@ -160,6 +160,11 @@ if __name__ == "__main__":
     # (smallest first) and evaluate that ordered outcome as a leaf.
     parser.add_argument('-dive', action='store_true', default=False)
 
+    # Input: with -membership, take an outcome that still has blocks of two
+    # or more as final with the bound it has (after its merged MINLP when
+    # MINLPs are on), instead of refining it (for measuring refinement).
+    parser.add_argument('-norefine', action='store_true', default=False)
+
     # Output: file to write, at the end of the run, the election orders
     # behind the final lower and upper bounds.
     parser.add_argument('-orders', dest='orders', type=str, default=None)

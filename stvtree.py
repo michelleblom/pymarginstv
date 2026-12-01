@@ -2503,6 +2503,8 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
         raise SystemExit("-membership needs -useqprefix, -eqlbc and "
                          "-nominlps or -m, and cannot be combined with "
                          "-allminlps or -weakseed")
+    if getattr(args, 'norefine', False) and not getattr(args, 'membership', False):
+        raise SystemExit("-norefine needs -membership")
 
     initargs = (ballots, ballot_metadata, lite_cands, winner_set, ncands, args, quota, \
         tot_ballots, list(order_c), list(order_a))
@@ -2745,9 +2747,11 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                             print("        PRUNED!", file=log, flush=True)
                         continue
 
+                    norefine = membership and getattr(args, 'norefine', False)
                     if isleaf and (membership or weakseed) and \
-                        (refinable(blocks) or \
-                        (membership and not args.nominlps and not solved)):
+                        ((refinable(blocks) and not norefine) or \
+                        (membership and not args.nominlps and not solved and \
+                        (not norefine or to_solve(node_order_a, blocks, refined)))):
                         # A complete outcome bounded only by its blocks, or
                         # (without -nominlps) one whose merged MINLP is still
                         # to be solved. It goes to the frontier, and is solved
@@ -2766,7 +2770,8 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                         if log is not None and idx is None:
                             print("        SUBSUMED", file=log, flush=True)
                     elif isleaf:
-                        # fully evaluated leaf nodes
+                        # fully evaluated leaf nodes (-norefine: outcomes
+                        # with blocks too)
                         if log != None:
                             print("        LEAF", file=log, flush=True)
 
@@ -3940,6 +3945,7 @@ def membership_children(fdist: float, eqlbctx: EqlbCtx, forder_c: list[int], \
         # split while it has blocks of two or more.
         if not args.nominlps and not fsolved and \
             to_solve(forder_a, fblocks, frefined):
+            # (-norefine: only outcomes that can be solved reach here.)
             rem = [c for c in range(ncands) if c not in set(forder_c)]
             return [(fdist, EqlbCtx(ncands, {}, 0, 0, 0, [0] * ncands, set(), \
                 [], set(), {}, 0), blank_disp_cache(ncands), list(forder_c), \

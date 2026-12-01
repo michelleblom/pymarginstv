@@ -49,6 +49,9 @@ struct Options {
     // -dive: when a complete outcome is first refined, also put every block
     // in order of the tallies at its start and evaluate it as a leaf.
     bool dive = false;
+    // -norefine: with -membership, an outcome with blocks is final with the
+    // bound it has instead of being refined.
+    bool norefine = false;
     // -evalpara: both levels of parallelism always run here, but the flag
     // still decides one set order the Python logs (see generate_children).
     bool evalpara = false;
