@@ -93,6 +93,8 @@ struct ChildSpec {
     std::vector<Cand> rem;
     bool isleaf = false;
     PyNum running_ub;
+    // false: bounds only, no MINLP (-dive's candidate outcomes).
+    bool solve = true;
 };
 
 struct ChildResult {
@@ -134,7 +136,8 @@ struct Expansion {
 
 InitialResult eval_child_initial(const SearchInputs& in, std::vector<Cand> order_c,
                                  std::vector<int> order_a, OrderQ order_q, const CandSet& winners,
-                                 std::vector<Cand> rem, const PyNum& running_ub);
+                                 std::vector<Cand> rem, const PyNum& running_ub,
+                                 bool allow_solve = true);
 
 Expansion generate_children(const SearchInputs& in, const TreeNode& node, const PyNum& running_ub);
 

@@ -107,7 +107,7 @@ DispCache blank_disp(int ncands) {
 
 InitialResult eval_child_initial(const SearchInputs& in, std::vector<Cand> order_c,
                                  std::vector<int> order_a, OrderQ order_q, const CandSet& winners,
-                                 std::vector<Cand> rem, const PyNum& running_ub) {
+                                 std::vector<Cand> rem, const PyNum& running_ub, bool allow_solve) {
     const auto& o = *in.options;
     const auto n = in.bounds.ncands;
     const PrefixRef p{order_c, order_a, &order_q};
@@ -142,7 +142,7 @@ InitialResult eval_child_initial(const SearchInputs& in, std::vector<Cand> order
     res.lb = py_max(res.dlb, res.eqlb);
 
     // Initial nodes are internal, so they are solved only under -allminlps.
-    const auto skipsolve = o.nominlps || !o.allminlps;
+    const auto skipsolve = o.nominlps || !o.allminlps || !allow_solve;
     if (res.lb >= running_ub || skipsolve) {
         res.dist = res.lb;
         res.dist_ub = res.lb;
@@ -352,7 +352,8 @@ ChildResult eval_child(const SearchInputs& in, const Expansion& ex, const ChildS
 
     // Solve a leaf always, an internal node only under -allminlps, and
     // nothing under -nominlps.
-    const auto skipsolve = o.nominlps || !(o.allminlps || spec.isleaf);
+    // spec.solve false (-dive's candidate outcomes): bounds only.
+    const auto skipsolve = o.nominlps || !(o.allminlps || spec.isleaf) || !spec.solve;
     if (lowerbound >= spec.running_ub || skipsolve) {
         res.dist = lowerbound;
         res.dist_ub = lowerbound;
@@ -969,7 +970,7 @@ struct DiveState {
 // (dive_walk in stvtree.py).
 ChildResult dive_walk(const SearchInputs& in, const DiveLeaf& leaf, const PyNum& running_ub,
                       const DiveState* start = nullptr, int stop = -1,
-                      std::optional<DiveState>* at = nullptr) {
+                      std::optional<DiveState>* at = nullptr, bool allow_solve = true) {
     const auto& o = *in.options;
     const auto n = in.bounds.ncands;
     const auto& oc = leaf.order_c;
@@ -1018,7 +1019,7 @@ ChildResult dive_walk(const SearchInputs& in, const DiveLeaf& leaf, const PyNum&
     if (start == nullptr) {
         parent = prefix(1, false);
         auto init = eval_child_initial(in, parent.order_c, parent.order_a, parent.order_q,
-                                       parent.winners, parent.rem, running_ub);
+                                       parent.winners, parent.rem, running_ub, allow_solve);
         res.lb = init.lb;
         res.dlb = init.dlb;
         res.eqlb = init.eqlb;
@@ -1067,6 +1068,7 @@ ChildResult dive_walk(const SearchInputs& in, const DiveLeaf& leaf, const PyNum&
             child = prefix(m, false);
         }
         child.parent_dist = dist;
+        child.solve = allow_solve;
         res = eval_child(in, ex, child);
         if (!res.dist || *res.dist >= running_ub) {
             return res;
@@ -1084,16 +1086,21 @@ ChildResult dive_walk(const SearchInputs& in, const DiveLeaf& leaf, const PyNum&
 }
 
 ChildResult dive_value(const SearchInputs& in, const DiveLeaf& leaf, const PyNum& running_ub,
-                       const DiveState* start = nullptr) {
-    return dive_walk(in, leaf, running_ub, start);
+                       const DiveState* start = nullptr, bool allow_solve = true) {
+    return dive_walk(in, leaf, running_ub, start, -1, nullptr, allow_solve);
 }
 
 void Search::dive() {
+    // Without -nominlps the candidate outcomes and the local search use the
+    // bounds alone, and only the outcome the dive ends with gets its MINLP
+    // solved before it can lower the upper bound (treestv in stvtree.py).
+    const auto minlps = !o_.nominlps;
     const auto leaves = dive_leaves(in_);
     std::vector<ChildResult> results(leaves.size());
     const auto ub = running_ub_;
-    tbb::parallel_for(std::size_t{0}, leaves.size(),
-                      [&](std::size_t i) { results[i] = dive_value(in_, leaves[i], ub); });
+    tbb::parallel_for(std::size_t{0}, leaves.size(), [&](std::size_t i) {
+        results[i] = dive_value(in_, leaves[i], ub, nullptr, !minlps);
+    });
     for (std::size_t i = 0; i < results.size(); ++i) {
         const auto& c = results[i];
         const auto& l = leaves[i];
@@ -1109,7 +1116,7 @@ void Search::dive() {
             log_.line("    DISTANCE " + c.dist->str() + "/" + c.dist_ub->str() +
                       ", MINLP used: " + std::string(py_bool(c.solved)));
         }
-        if (!c.dist || *c.dist < PyNum::integer(0) || *c.dist >= running_ub_) {
+        if (minlps || !c.dist || *c.dist < PyNum::integer(0) || *c.dist >= running_ub_) {
             continue;
         }
         log_.line("Reducing upper bound from " + running_ub_.str() + " to " + c.dist->str());
@@ -1137,14 +1144,14 @@ void Search::dive() {
         // walk is done once.
         const auto first = std::max(1, dive_size(cur) - kDiveWindow);
         std::optional<DiveState> state;
-        dive_walk(in_, cur, cur_val, nullptr, first, &state);
+        dive_walk(in_, cur, cur_val, nullptr, first, &state, !minlps);
         if (!state) {
             break;
         }
         const auto moves = dive_moves(in_, cur, first);
         std::vector<ChildResult> vals(moves.size());
         tbb::parallel_for(std::size_t{0}, moves.size(), [&](std::size_t i) {
-            vals[i] = dive_value(in_, moves[i], cur_val, &*state);
+            vals[i] = dive_value(in_, moves[i], cur_val, &*state, !minlps);
         });
         std::optional<std::size_t> pick;
         for (std::size_t i = 0; i < vals.size(); ++i) {
@@ -1167,6 +1174,24 @@ void Search::dive() {
                   c.eqlb.str() + ")");
         log_.line("    DISTANCE " + c.dist->str() + "/" + c.dist_ub->str() +
                   ", MINLP used: " + std::string(py_bool(c.solved)));
+    }
+    if (minlps) {
+        // The dive's outcome, evaluated as the search evaluates a leaf (its
+        // MINLP solved).
+        const auto c = dive_value(in_, cur, running_ub_);
+        if (c.solved) {
+            ++nsolves_;
+        }
+        log_.line("DIVE FINAL " + py_list_str(cur.order_c) + "/" + py_list_str(cur.order_a) +
+                  "/" + order_q_str(cur.order_q) + " LB " + c.lb.str() + " (D " + c.dlb.str() +
+                  " EQ " + c.eqlb.str() + ")");
+        if (!c.dist) {
+            log_.line("    DISTANCE None/Infeasible");
+        } else {
+            log_.line("    DISTANCE " + c.dist->str() + "/" + c.dist_ub->str() +
+                      ", MINLP used: " + std::string(py_bool(c.solved)));
+        }
+        cur_val = c.dist && *c.dist >= PyNum::integer(0) ? *c.dist : running_ub_;
     }
     if (cur_val < running_ub_) {
         log_.line("Reducing upper bound from " + running_ub_.str() + " to " + cur_val.str());

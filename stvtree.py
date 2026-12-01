@@ -2452,7 +2452,8 @@ DiveState = Tuple[int, EqlbCtx, DispCache, float, tuple]
 def dive_walk(order_c: list[int], order_a: list[int], \
     order_q: dict[int, QRange], winners: set[int], rem: list[int], \
     running_ub: float, start: Optional[DiveState] = None, \
-    stop: Optional[int] = None) -> tuple[tuple, Optional[DiveState]]:
+    stop: Optional[int] = None, solve: bool = True) \
+    -> tuple[tuple, Optional[DiveState]]:
     """
         -dive: a leaf's bound as the search would give it on reaching the
         leaf. Each prefix on the way is evaluated as a child of the one
@@ -2461,7 +2462,8 @@ def dive_walk(order_c: list[int], order_a: list[int], \
         prefix whose bound reaches running_ub.
 
         start resumes from a prefix already evaluated; with stop, the walk
-        ends at that prefix length and also returns its state.
+        ends at that prefix length and also returns its state. With solve
+        False no MINLP is solved: the bounds alone are used.
 
         Returns (lb, dlb, eqlb, dist, dist_ub, solved) of the last prefix
         evaluated, and the state at stop (None when not reached).
@@ -2486,7 +2488,7 @@ def dive_walk(order_c: list[int], order_a: list[int], \
         m0 = 1
         pc, pa, pq, pw, pr = prefix(1)
         lb, dlb, eqlb, node, solved = eval_child_initial(pc, pa, pq, pw, pr, \
-            running_ub)
+            running_ub, solve)
         dist, dist_ub = node.dist, node.dist_ub
         out = (lb, dlb, eqlb, dist, dist_ub, solved)
         if size == 1 or dist is None or dist >= running_ub:
@@ -2515,7 +2517,8 @@ def dive_walk(order_c: list[int], order_a: list[int], \
             cc, ca, cq, cw, cr = prefix(m)
             child = (cc, ca, cq, cw, cr, False)
         res = eval_child(dist, eqlbctx, disp_cache, child[0], child[1], \
-            child[2], child[3], child[4], child[5], running_ub, elim_tallies)
+            child[2], child[3], child[4], child[5], running_ub, elim_tallies, \
+            solve)
         dist = res[9]
         out = (res[6], res[7], res[8], res[9], res[10], res[13])
         if dist is None or dist >= running_ub:
@@ -2530,41 +2533,14 @@ def dive_walk(order_c: list[int], order_a: list[int], \
 
 def dive_value(order_c: list[int], order_a: list[int], \
     order_q: dict[int, QRange], winners: set[int], rem: list[int], \
-    running_ub: float, start: Optional[DiveState] = None) -> tuple:
+    running_ub: float, start: Optional[DiveState] = None, \
+    solve: bool = True) -> tuple:
     """
         -dive: (lb, dlb, eqlb, dist, dist_ub, solved) of a leaf, as
         dive_walk gives it.
     """
     return dive_walk(order_c, order_a, order_q, winners, rem, running_ub, \
-        start)[0]
-    eqlbctx, disp_cache = restore_derived(node.eqlbctx, node.disp_cache, pc)
-
-    for m in range(2, size + 1):
-        # The shared work generate_children does for the parent's children.
-        elim_tallies = None
-        if args.dlbc:
-            disp_cache = update_disp_cache_q_prefix(disp_cache, ballots, pc, \
-                pq, pr, eqlbctx.transfer)
-        if args.prec_et and args.eqlbc:
-            elim_tallies = compute_round_tallies_q_prefix(ballots, \
-                eqlbctx.gone, eqlbctx.gone_set, eqlbctx.transfer, \
-                eqlbctx.winners, pq, eqlbctx.gone_pos, ncands)
-
-        if m == size:
-            child = (order_c, order_a, order_q, winners, rem, True)
-        else:
-            cc, ca, cq, cw, cr = prefix(m)
-            child = (cc, ca, cq, cw, cr, False)
-        res = eval_child(dist, eqlbctx, disp_cache, child[0], child[1], \
-            child[2], child[3], child[4], child[5], running_ub, elim_tallies)
-        lb, dlb, eqlb, dist, dist_ub, solved = res[6], res[7], res[8], \
-            res[9], res[10], res[13]
-        if dist is None or dist >= running_ub:
-            break
-        eqlbctx, disp_cache = res[1], res[2]
-        pc, pa, pq, pw, pr = child[0], child[1], child[2], child[3], child[4]
-
-    return lb, dlb, eqlb, dist, dist_ub, solved
+        start, None, solve)[0]
 
 
 # -orders: an election order behind a bound: (order_c, order_a, order_q,
@@ -2750,9 +2726,15 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
     try:
         # -dive: start from the cheapest leaf near the reported last seat.
         if reported_q is not None:
+            # Without -nominlps the candidate outcomes and the local search
+            # use the bounds alone, and only the outcome the dive ends with
+            # gets its MINLP solved before it can lower the upper bound.
+            # With -nominlps the two are the same, and every candidate can
+            # lower it.
+            minlps = not args.nominlps
             leaves = dive_leaves(order_c, order_a, reported_q, winner_set, \
                 ncands, args.seats)
-            specs = [leaf + (running_ub,) for leaf in leaves]
+            specs = [leaf + (running_ub, None, not minlps) for leaf in leaves]
             if pool is not None:
                 dived = pool.starmap(dive_value, specs)
             else:
@@ -2771,7 +2753,7 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                     else:
                         print("    DISTANCE {}/{}, MINLP used: {}".format( \
                             dist, dist_ub, solved), file=log, flush=True)
-                if dist is None or dist < 0 or dist >= running_ub:
+                if minlps or dist is None or dist < 0 or dist >= running_ub:
                     continue
                 if log != None:
                     print("Reducing upper bound from {} to {}".format( \
@@ -2792,12 +2774,13 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                     # The rounds before the window are the same in every
                     # move: their walk is done once.
                     first = max(1, dive_size(cur[1], cur[4]) - DIVE_WINDOW)
-                    _, state = dive_walk(*cur, cur_val, None, first)
+                    _, state = dive_walk(*cur, cur_val, None, first, \
+                        not minlps)
                     if state is None:
                         break
                     moves = dive_moves(cur, first, winner_set, ncands, \
                         args.seats)
-                    specs = [m + (cur_val, state) for m in moves]
+                    specs = [m + (cur_val, state, not minlps) for m in moves]
                     if pool is not None:
                         vals = pool.starmap(dive_value, specs)
                     else:
@@ -2817,6 +2800,25 @@ def treestv(ballots: list[Ballot], ballot_metadata : BallotMetadata, candidates:
                             flush=True)
                         print("    DISTANCE {}/{}, MINLP used: {}".format( \
                             dist, dist_ub, solved), file=log, flush=True)
+                if minlps:
+                    # The dive's outcome, evaluated as the search evaluates a
+                    # leaf (its MINLP solved).
+                    lb, dlb, eqlb, dist, dist_ub, solved = dive_value(*cur, \
+                        running_ub)
+                    if solved:
+                        nsolves += 1
+                    if log != None:
+                        print("DIVE FINAL {}/{}/{} LB {} (D {} EQ {})".format( \
+                            cur[0], cur[1], cur[2], lb, dlb, eqlb), file=log, \
+                            flush=True)
+                        if dist is None:
+                            print("    DISTANCE None/Infeasible", file=log, \
+                                flush=True)
+                        else:
+                            print("    DISTANCE {}/{}, MINLP used: {}".format( \
+                                dist, dist_ub, solved), file=log, flush=True)
+                    cur_val = dist if dist is not None and dist >= 0 \
+                        else running_ub
                 if cur_val < running_ub:
                     if log != None:
                         print("Reducing upper bound from {} to {}".format( \
@@ -3188,7 +3190,7 @@ def solve_stvdistance(candidates: Sequence[CandidateLike], \
 # algorithm or whether they are children that have been generated through expansion.
 def eval_child_initial(node_order_c: list[int], node_order_a: list[int], \
                        node_order_q: dict[int, QRange], node_winners: set[int], \
-                       rem: list[int], running_ub: float) \
+                       rem: list[int], running_ub: float, solve: bool = True) \
                        -> tuple[float, float, float, TreeNode, bool]:
     # Get the context that was initialised through init_worker. Note that full_order_c
     # and full_order_a represents the reported complete outcome.
@@ -3267,7 +3269,7 @@ def eval_child_initial(node_order_c: list[int], node_order_a: list[int], \
     # frontier, never leaf-handled, and they are solved as non-leaves -- so
     # like every other internal node they are only solved under -allminlps.
     # This is eval_child's skipsolve with isleaf fixed to False.
-    skipsolve: bool = args.nominlps or not args.allminlps
+    skipsolve: bool = args.nominlps or not args.allminlps or not solve
 
     if lb >= running_ub or skipsolve:
         return lb, disp_lowerbound, eqlb, TreeNode(node_order_c, node_order_a, node_order_q, \
@@ -3289,7 +3291,8 @@ def eval_child_initial(node_order_c: list[int], node_order_a: list[int], \
 def eval_child(parent_dist: float, eqlbctx: EqlbCtx, disp_cache: DispCache, node_order_c: list[int], \
                node_order_a: list[int], node_order_q: dict[int, QRange], \
                node_winners: set[int], rem: list[int], isleaf: bool, \
-               running_ub: float, precomputed_elim_tallies: Optional[Any] = None) -> ChildResult:
+               running_ub: float, precomputed_elim_tallies: Optional[Any] = None, \
+               solve: bool = True) -> ChildResult:
     # precomputed_elim_tallies is whatever generate_children computed once for
     # this node under -prec_et, and the two prefix variants carry different
     # payloads: a single list of round tallies for the quota-in-prefix bound, a
@@ -3364,7 +3367,9 @@ def eval_child(parent_dist: float, eqlbctx: EqlbCtx, disp_cache: DispCache, node
 
     # Solve a leaf always, an internal node only under -allminlps, and nothing
     # under -nominlps.
-    skipsolve: bool = args.nominlps or not (args.allminlps or isleaf)
+    # solve = False (-dive's candidate outcomes): bounds only.
+    skipsolve: bool = args.nominlps or not (args.allminlps or isleaf) or \
+        not solve
 
     if lowerbound >= running_ub or skipsolve:
         return (isleaf, _eqlbctx, _disp_cache, node_order_c, node_order_a, node_order_q, lowerbound, \
